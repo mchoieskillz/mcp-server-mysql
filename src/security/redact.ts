@@ -340,11 +340,12 @@ function walk(
 ): unknown {
   if (value == null) return value;
 
+  if (parentMatch !== null && !Array.isArray(value)) {
+    stats.fields++;
+    return typeof value === "string" ? maskByColumn(value) : "[REDACTED]";
+  }
+
   if (typeof value === "string") {
-    if (parentMatch !== null) {
-      stats.fields++;
-      return maskByColumn(value);
-    }
     // Attempt to parse JSON-encoded objects/arrays so that PII fields nested
     // inside audit columns like `new_value` are redacted by the same
     // column-name heuristics as top-level fields.

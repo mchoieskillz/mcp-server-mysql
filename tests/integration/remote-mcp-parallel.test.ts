@@ -28,6 +28,8 @@ describe("Remote MCP HTTP mode — parallel /mcp requests", () => {
         IS_REMOTE_MCP: "true",
         REMOTE_SECRET_KEY: SECRET,
         PORT,
+        REMOTE_HOST: "127.0.0.1",
+        ENABLE_LOGGING: "true",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -40,7 +42,7 @@ describe("Remote MCP HTTP mode — parallel /mcp requests", () => {
       );
 
       const onData = (chunk: Buffer) => {
-        if (chunk.toString().includes("listening on port")) {
+        if (chunk.toString().includes("MCP HTTP server listening on")) {
           clearTimeout(timer);
           resolve();
         }

@@ -24,19 +24,19 @@ MYSQL_DB=mcp_test
 **3. Run setup script:**
 
 ```bash
-pnpm run setup:test:db
+npm run setup:test:db
 ```
 
 ## Running Tests
 
 ```bash
-pnpm test                # all tests (runs setup:test:db first)
-pnpm test:unit           # unit tests only
-pnpm test:integration    # integration tests (requires MySQL)
-pnpm test:e2e            # end-to-end tests
-pnpm test:socket         # socket connection tests
-pnpm test:watch          # watch mode
-pnpm test:coverage       # coverage report
+npm test                  # all tests (runs setup:test:db first)
+npm run test:unit          # unit tests only
+npm run test:integration   # integration tests (requires MySQL)
+npm run test:e2e           # builds and tests the stdio server against MySQL
+npm run test:socket        # socket connection tests
+npm run test:watch         # watch mode
+npm run test:coverage      # coverage report
 ```
 
 ## Evals

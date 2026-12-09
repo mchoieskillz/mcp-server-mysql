@@ -237,6 +237,12 @@ describe("redactPII - nested structures", () => {
     });
   });
 
+  it("redacts numeric and date values in PII columns", () => {
+    expect(redactPII({ zip: 90210, dob: new Date("2000-01-01"), id: 7 })).toEqual({
+      zip: "[REDACTED]", dob: "[REDACTED]", id: 7,
+    });
+  });
+
   it("walks nested objects and arrays", () => {
     const input = {
       user: {

@@ -49,7 +49,13 @@ function readCACertificate(filePath: string): Buffer {
   return readSSLFile(filePath, 'CA certificate');
 }
 
-export const MCP_VERSION = "2.0.2";
+const packagePath = new URL("../../package.json", import.meta.url);
+export const MCP_VERSION: string = JSON.parse(
+  fs.readFileSync(
+    fs.existsSync(packagePath) ? packagePath : new URL("../package.json", packagePath),
+    "utf8",
+  ),
+).version;
 
 // @INFO: Load environment variables from .env file
 dotenv.config();
@@ -59,11 +65,6 @@ dotenv.config();
 const connectionStringConfig = process.env.MYSQL_CONNECTION_STRING
   ? parseMySQLConnectionString(process.env.MYSQL_CONNECTION_STRING)
   : {};
-
-// @INFO: Update the environment setup to ensure database is correctly set
-if (process.env.NODE_ENV === "test" && !process.env.MYSQL_DB) {
-  process.env.MYSQL_DB = "mcp_test_db"; // @INFO: Ensure we have a database name for tests
-}
 
 // Write operation flags (global defaults)
 export const ALLOW_INSERT_OPERATION =
@@ -190,12 +191,35 @@ export const SCHEMA_DDL_PERMISSIONS: SchemaPermissions = parseSchemaPermissions(
 // Remote MCP configuration
 export const IS_REMOTE_MCP = process.env.IS_REMOTE_MCP === "true";
 export const REMOTE_SECRET_KEY = process.env.REMOTE_SECRET_KEY || "";
-export const PORT = process.env.PORT || 3000;
+export const PORT = positiveInteger("PORT", 3000);
+export const REMOTE_HOST = process.env.REMOTE_HOST || "127.0.0.1";
+export const REMOTE_ALLOWED_HOSTS = new Set(
+  (process.env.REMOTE_ALLOWED_HOSTS ?? "").split(",").map((host) => host.trim().toLowerCase()).filter(Boolean),
+);
+export const REMOTE_ALLOWED_ORIGINS = new Set(
+  (process.env.REMOTE_ALLOWED_ORIGINS ?? "").split(",").map((origin) => origin.trim()).filter(Boolean),
+);
+
+function positiveInteger(name: string, fallback: number): number {
+  const value = Number(process.env[name] ?? fallback);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(name + " must be a positive integer");
+  }
+  return value;
+}
+
+export const MYSQL_QUERY_TIMEOUT_MS = positiveInteger("MYSQL_QUERY_TIMEOUT_MS", 10000);
+export const MYSQL_MAX_RESULT_ROWS = positiveInteger("MYSQL_MAX_RESULT_ROWS", 1000);
+export const MYSQL_MAX_RESULT_BYTES = positiveInteger("MYSQL_MAX_RESULT_BYTES", 1024 * 1024);
+
+const useTls = process.env.MYSQL_SSL === "true";
+const verifyTls = useTls && process.env.MYSQL_SSL_REJECT_UNAUTHORIZED !== "false";
+const password = connectionStringConfig.password ?? process.env.MYSQL_PASS ?? "";
 
 // Check if we're in multi-DB mode (no specific DB set)
-const dbFromEnvOrConnString = connectionStringConfig.database || process.env.MYSQL_DB;
-export const isMultiDbMode =
-  !dbFromEnvOrConnString || dbFromEnvOrConnString.trim() === "";
+const configuredDatabase = connectionStringConfig.database || process.env.MYSQL_DB;
+const database = configuredDatabase?.trim() ? configuredDatabase : undefined;
+export const isMultiDbMode = database === undefined;
 
 export const mcpConfig = {
   server: {
@@ -214,34 +238,29 @@ export const mcpConfig = {
           port: connectionStringConfig.port || Number(process.env.MYSQL_PORT || "3306"),
         }),
     user: connectionStringConfig.user || process.env.MYSQL_USER || "root",
-    password:
-      connectionStringConfig.password !== undefined
-        ? connectionStringConfig.password
-        : process.env.MYSQL_PASS === undefined
-          ? ""
-          : process.env.MYSQL_PASS,
-    database: connectionStringConfig.database || process.env.MYSQL_DB || undefined, // Allow undefined database for multi-DB mode
+    password,
+    multipleStatements: false,
+    database,
     connectionLimit: 10,
     waitForConnections: true,
     queueLimit: process.env.MYSQL_QUEUE_LIMIT ? parseInt(process.env.MYSQL_QUEUE_LIMIT, 10) : 100,
     enableKeepAlive: true,
     keepAliveInitialDelay: 0,
     connectTimeout: process.env.MYSQL_CONNECT_TIMEOUT ? parseInt(process.env.MYSQL_CONNECT_TIMEOUT, 10) : 10000,
+    // mysql2 has a built-in fallback for this plugin, so override it even when TLS is off.
     authPlugins: {
-      mysql_clear_password: () => () =>
-        Buffer.from(
-          connectionStringConfig.password !== undefined
-            ? connectionStringConfig.password
-            : process.env.MYSQL_PASS !== undefined
-              ? process.env.MYSQL_PASS
-              : ""
-        ),
+      mysql_clear_password: () => async () => {
+        if (!verifyTls) {
+          throw new Error("mysql_clear_password requires verified TLS");
+        }
+        return Buffer.from(password + "\0");
+      },
     },
-    ...(process.env.MYSQL_SSL === "true"
+    ...(useTls
       ? {
           ssl: {
-            rejectUnauthorized:
-              process.env.MYSQL_SSL_REJECT_UNAUTHORIZED === "true",
+            rejectUnauthorized: verifyTls,
+            verifyIdentity: verifyTls,
             // Add CA certificate if provided
             ...(process.env.MYSQL_SSL_CA
               ? { ca: readCACertificate(process.env.MYSQL_SSL_CA) }

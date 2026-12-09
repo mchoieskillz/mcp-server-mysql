@@ -64,7 +64,7 @@ Controls schema introspection behavior:
 - **Pass-through** (runs unchanged): `SHOW TABLES`, `SHOW TABLE STATUS`, `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW CHARACTER SET`, `SHOW COLLATION`
 - **Rejected**: `SHOW CREATE TABLE`, `SHOW CREATE VIEW`, `SELECT` on `information_schema` or `mysql`
 
-Use `SHOW COLUMNS` / `DESCRIBE` or the `mysql://tables/{name}` MCP resource instead of `SHOW CREATE TABLE`.
+Use `SHOW COLUMNS` / `DESCRIBE` or the `mysql://tables/{schema}/{table}` MCP resource instead of `SHOW CREATE TABLE`.
 
 Set `true` to bypass entirely and return raw results.
 

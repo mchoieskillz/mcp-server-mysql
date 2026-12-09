@@ -1,31 +1,30 @@
 import * as mysql2 from "mysql2/promise";
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
-import {
-  executeReadOnlyQuery,
-  executeWriteQuery,
-} from "../../../dist/src/db/index.js";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import * as dotenv from "dotenv";
 
-// Create test environment for multi-DB mode
+dotenv.config({ path: ".env.test" });
+
+type DbModule = typeof import("../../../src/db/index.js");
+
 describe("Multi-DB Mode", () => {
-  let pool: any;
+  let pool: mysql2.Pool;
+  let dbModule: DbModule;
+  let executeReadOnlyQuery: DbModule["executeReadOnlyQuery"];
+  let executeWriteQuery: DbModule["executeWriteQuery"];
 
   beforeAll(async () => {
-    // Mock environment variables for multi-DB mode
-    // Clear the database name to enable multi-DB mode
-    const originalDbName = process.env.MYSQL_DB;
-    process.env.MYSQL_DB = "";
+    vi.stubEnv("MYSQL_DB", "");
+    vi.stubEnv("MULTI_DB_WRITE_MODE", "false");
+    vi.stubEnv("ALLOW_INSERT_OPERATION", "false");
+    vi.stubEnv("ALLOW_UPDATE_OPERATION", "false");
+    vi.stubEnv("ALLOW_DELETE_OPERATION", "false");
+    vi.stubEnv("ALLOW_DDL_OPERATION", "false");
+    vi.stubEnv("SCHEMA_INSERT_PERMISSIONS", "multi_db_test_1:true,multi_db_test_2:false");
+    vi.stubEnv("ENABLE_PII_REDACTION", "false");
+    vi.resetModules();
+    dbModule = await import("../../../src/db/index.js");
+    ({ executeReadOnlyQuery, executeWriteQuery } = dbModule);
 
-    // Set write permissions to false for safety in multi-DB mode
-    process.env.ALLOW_INSERT_OPERATION = "false";
-    process.env.ALLOW_UPDATE_OPERATION = "false";
-    process.env.ALLOW_DELETE_OPERATION = "false";
-    process.env.ALLOW_DDL_OPERATION = "false";
-
-    // Configure schema-specific permissions
-    process.env.SCHEMA_INSERT_PERMISSIONS =
-      "multi_db_test_1:true,multi_db_test_2:false";
-
-    // Create connection pool for testing
     const config: any = {
       host: process.env.MYSQL_HOST || "127.0.0.1",
       port: Number(process.env.MYSQL_PORT || "3306"),
@@ -69,14 +68,6 @@ describe("Multi-DB Mode", () => {
       connection.release();
     }
 
-    return () => {
-      // Restore original DB name
-      if (originalDbName) {
-        process.env.MYSQL_DB = originalDbName;
-      } else {
-        delete process.env.MYSQL_DB;
-      }
-    };
   });
 
   beforeEach(async () => {
@@ -110,11 +101,9 @@ describe("Multi-DB Mode", () => {
       connection.release();
     }
 
-    // Close the pool
     await pool.end();
-
-    // Clean up environment variables
-    delete process.env.SCHEMA_INSERT_PERMISSIONS;
+    if (dbModule.poolPromise) await (await dbModule.poolPromise).end();
+    vi.unstubAllEnvs();
   });
 
   // Test querying from multiple databases in multi-DB mode
@@ -140,18 +129,9 @@ describe("Multi-DB Mode", () => {
     expect(data2[0].name).toBe("DB 2 - Record 1");
   });
 
-  // Test USE statement in multi-DB mode
-  it("should handle USE statements properly", async () => {
-    // Use the first database and then query without schema prefix
-    const result = await executeReadOnlyQuery(`
-      USE multi_db_test_1;
-      SELECT * FROM test_table;
-    `);
-
-    expect(result.isError).toBe(false);
-    const data = JSON.parse(result.content[0].text);
-    expect(data.length).toBe(2);
-    expect(data[0].name).toBe("DB 1 - Record 1");
+  it("requires one statement per tool call", async () => {
+    await expect(executeReadOnlyQuery("SELECT 1; SELECT 2"))
+      .rejects.toThrow("Exactly one SQL statement is required");
   });
 
   // Test schema-specific permissions in multi-DB mode

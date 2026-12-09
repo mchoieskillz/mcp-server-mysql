@@ -21,11 +21,8 @@ jobs:
         with:
           node-version: '22'
       
-      - name: Clear npm cache
-        run: npm cache clean --force
-
       - name: Install dependencies
-        run: npm install
+        run: npm ci --ignore-scripts
 
       - name: Run ESLint
         run: npm run lint:eslint

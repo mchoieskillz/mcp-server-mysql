@@ -59,8 +59,8 @@ describe("containsSelectStar", () => {
   });
 
   describe("safe behaviour on parser failure", () => {
-    it("returns false (does not block) when SQL fails to parse", () => {
-      expect(containsSelectStar("THIS IS NOT VALID SQL ;;;")).toBe(false);
+    it("rejects unparseable SQL", () => {
+      expect(() => containsSelectStar("not a SQL statement")).toThrow("Parsing failed");
     });
   });
 });

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { readCACertificate } from '../../src/config/index.js';
@@ -50,5 +50,28 @@ describe('readCACertificate', () => {
     const result = readCACertificate(relativePath);
     expect(result).toBeInstanceOf(Buffer);
     expect(result.length).toBeGreaterThan(0);
+  });
+});
+
+describe("TLS defaults", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("verifies the certificate and server identity when TLS is enabled", async () => {
+    vi.stubEnv("MYSQL_SSL", "true");
+    vi.stubEnv("MYSQL_SSL_REJECT_UNAUTHORIZED", "");
+    vi.resetModules();
+    const { mcpConfig } = await import("../../src/config/index.js");
+    expect(mcpConfig.mysql.ssl).toMatchObject({
+      rejectUnauthorized: true,
+      verifyIdentity: true,
+    });
+  });
+
+  it("rejects clear-text authentication when TLS is off", async () => {
+    vi.stubEnv("MYSQL_SSL", "false");
+    vi.resetModules();
+    const { mcpConfig } = await import("../../src/config/index.js");
+    await expect(mcpConfig.mysql.authPlugins.mysql_clear_password()())
+      .rejects.toThrow("requires verified TLS");
   });
 });

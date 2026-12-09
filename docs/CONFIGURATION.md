@@ -25,7 +25,9 @@ Useful for rotating/expiring credentials. Store via env, not in version-controll
 | Variable | Default | Description |
 |---|---|---|
 | `MYSQL_POOL_SIZE` | `10` | Connection pool size |
-| `MYSQL_QUERY_TIMEOUT` | `30000` | Query timeout (ms) |
+| `MYSQL_QUERY_TIMEOUT_MS` | `10000` | Statement deadline in milliseconds |
+| `MYSQL_MAX_RESULT_ROWS` | `1000` | Maximum rows returned by a query or metadata lookup |
+| `MYSQL_MAX_RESULT_BYTES` | `1048576` | Maximum JSON result size in bytes |
 | `MYSQL_CACHE_TTL` | `60000` | Cache TTL (ms) |
 | `MYSQL_QUEUE_LIMIT` | `100` | Max queued connection requests |
 | `MYSQL_CONNECT_TIMEOUT` | `10000` | Connection timeout (ms) |
@@ -42,6 +44,7 @@ Useful for rotating/expiring credentials. Store via env, not in version-controll
 | `MYSQL_RATE_LIMIT` | `100` | Max queries per minute |
 | `MYSQL_MAX_QUERY_COMPLEXITY` | `1000` | Max query complexity score |
 | `MYSQL_SSL` | `false` | Enable SSL/TLS |
+| `MYSQL_SSL_REJECT_UNAUTHORIZED` | `true` | Verify the MySQL certificate and identity when TLS is enabled |
 | `MYSQL_SSL_CA` | — | Path to SSL CA certificate (PEM) |
 | `MYSQL_SSL_CERT` | — | Path to client certificate (PEM, for mTLS) |
 | `MYSQL_SSL_KEY` | — | Path to client private key (PEM, for mTLS) |
@@ -57,7 +60,7 @@ SCHEMA_DELETE_PERMISSIONS=development:false,test:true,production:false
 SCHEMA_DDL_PERMISSIONS=development:false,test:true,production:false
 ```
 
-Multi-DB mode: `MULTI_DB_WRITE_MODE=false` (default — write disabled across all DBs).
+In multi-DB mode, explicit schema grants apply by default. Set `MULTI_DB_WRITE_MODE=true` to allow global write flags to apply to schemas without an override. Qualify each write target with its schema.
 
 See [README-MULTI-DB.md](../README-MULTI-DB.md) for full details.
 
@@ -86,16 +89,19 @@ See [PII-REDACTION.md](./PII-REDACTION.md) for full documentation.
 
 | Variable | Default | Description |
 |---|---|---|
-| `MYSQL_ENABLE_LOGGING` | `false` | Enable query logging |
-| `MYSQL_LOG_LEVEL` | `info` | Log level |
-| `MYSQL_METRICS_ENABLED` | `false` | Enable performance metrics |
+| `ENABLE_LOGGING` | `false` | Send diagnostics to stderr |
 
 ## Remote MCP
 
 | Variable | Default | Description |
 |---|---|---|
 | `IS_REMOTE_MCP` | `false` | Enable HTTP server mode |
-| `REMOTE_SECRET_KEY` | — | Bearer token for remote auth |
+| `REMOTE_SECRET_KEY` | — | Required Bearer token when remote mode is enabled |
+| `REMOTE_HOST` | `127.0.0.1` | HTTP bind address |
+| `REMOTE_ALLOWED_HOSTS` | — | Additional comma-separated Host header values, with ports when applicable |
+| `REMOTE_ALLOWED_ORIGINS` | — | Comma-separated browser Origin values to allow |
+| `REMOTE_TLS_CERT` | — | HTTPS certificate file, required for a non-loopback bind |
+| `REMOTE_TLS_KEY` | — | HTTPS private key file, required for a non-loopback bind |
 | `PORT` | `3000` | HTTP server port |
 
 ## Advanced Config Example
@@ -114,14 +120,14 @@ See [PII-REDACTION.md](./PII-REDACTION.md) for full documentation.
         "MYSQL_DB": "db_name",
         "PATH": "/path/to/node/bin:/usr/bin:/bin",
         "MYSQL_POOL_SIZE": "10",
-        "MYSQL_QUERY_TIMEOUT": "30000",
+        "MYSQL_QUERY_TIMEOUT_MS": "10000",
         "MYSQL_CACHE_TTL": "60000",
         "MYSQL_RATE_LIMIT": "100",
         "MYSQL_SSL": "false",
         "ALLOW_INSERT_OPERATION": "false",
         "ALLOW_UPDATE_OPERATION": "false",
         "ALLOW_DELETE_OPERATION": "false",
-        "MYSQL_ENABLE_LOGGING": "false"
+        "ENABLE_LOGGING": "false"
       }
     }
   }

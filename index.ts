@@ -13,20 +13,17 @@ import { z } from "zod";
 import { log } from "./src/utils/index.js";
 import type { TableRow, ColumnRow } from "./src/types/index.js";
 import {
-  ALLOW_DELETE_OPERATION,
-  ALLOW_DDL_OPERATION,
-  ALLOW_INSERT_OPERATION,
-  ALLOW_UPDATE_OPERATION,
-  SCHEMA_DELETE_PERMISSIONS,
-  SCHEMA_DDL_PERMISSIONS,
-  SCHEMA_INSERT_PERMISSIONS,
-  SCHEMA_UPDATE_PERMISSIONS,
   isMultiDbMode,
   mcpConfig as config,
   MCP_VERSION as version,
   IS_REMOTE_MCP,
   REMOTE_SECRET_KEY,
   PORT,
+  REMOTE_HOST,
+  REMOTE_ALLOWED_HOSTS,
+  REMOTE_ALLOWED_ORIGINS,
+  MYSQL_MAX_RESULT_ROWS,
+  MYSQL_MAX_RESULT_BYTES,
   ENABLE_PII_REDACTION,
   PII_EXTRA_COLUMNS,
   PII_EXTRA_COLUMN_PATTERNS,
@@ -42,67 +39,43 @@ import {
 
 import express, { Request, Response } from "express";
 import { fileURLToPath } from 'url';
-import { realpathSync } from 'fs';
+import { readFileSync, realpathSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { createServer as createHttpsServer } from "node:https";
+import { hasWritePermissions, writePermissions, type WritePermission } from "./src/db/permissions.js";
 
 
 log("info", `Starting MySQL MCP server v${version}...`);
 
-// Update tool description to include multi-DB mode and schema-specific permissions
-const toolVersion = `MySQL MCP Server [v${process.env.npm_package_version}]`;
-let toolDescription = `[${toolVersion}] Run SQL queries against MySQL database`;
+const operations = (Object.keys(writePermissions) as WritePermission[])
+  .filter(hasWritePermissions)
+  .map((operation) => operation.toUpperCase());
+const isReadOnly = operations.length === 0;
+const toolDescription = [
+  "[MySQL MCP Server v" + version + "] Run SQL queries against MySQL",
+  isMultiDbMode ? "(Multi-DB mode)" : "",
+  isReadOnly ? "(READ-ONLY)" : "(READ and permitted " + operations.join(", ") + " operations)",
+].filter(Boolean).join(" ");
 
-if (isMultiDbMode) {
-  toolDescription += " (Multi-DB mode enabled)";
+const tablesUri = "mysql://tables";
+const metadataSchemas = "('information_schema', 'mysql', 'performance_schema', 'sys')";
+const tableListSql = "SELECT TABLE_NAME AS name, TABLE_SCHEMA AS `database`, TABLE_COMMENT AS description " +
+  "FROM information_schema.tables WHERE TABLE_SCHEMA NOT IN " + metadataSchemas +
+  " ORDER BY TABLE_SCHEMA, TABLE_NAME LIMIT " + (MYSQL_MAX_RESULT_ROWS + 1);
+const columnListSql = "SELECT COLUMN_NAME AS column_name, DATA_TYPE AS data_type " +
+  "FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? " +
+  "AND TABLE_SCHEMA NOT IN " + metadataSchemas + " ORDER BY ORDINAL_POSITION LIMIT " + (MYSQL_MAX_RESULT_ROWS + 1);
+const listTables = () => executeQuery<TableRow[]>(tableListSql);
+const tableUri = (schema: string, table: string) =>
+  tablesUri + "/" + encodeURIComponent(schema) + "/" + encodeURIComponent(table);
+
+function serializeResource(value: unknown): string {
+  const text = JSON.stringify(value, null, 2);
+  if (Buffer.byteLength(text) > MYSQL_MAX_RESULT_BYTES) {
+    throw new Error("Resource exceeds MYSQL_MAX_RESULT_BYTES");
+  }
+  return text;
 }
-
-if (
-  ALLOW_INSERT_OPERATION ||
-  ALLOW_UPDATE_OPERATION ||
-  ALLOW_DELETE_OPERATION ||
-  ALLOW_DDL_OPERATION
-) {
-  // At least one write operation is enabled
-  toolDescription += " with support for:";
-
-  if (ALLOW_INSERT_OPERATION) {
-    toolDescription += " INSERT,";
-  }
-
-  if (ALLOW_UPDATE_OPERATION) {
-    toolDescription += " UPDATE,";
-  }
-
-  if (ALLOW_DELETE_OPERATION) {
-    toolDescription += " DELETE,";
-  }
-
-  if (ALLOW_DDL_OPERATION) {
-    toolDescription += " DDL,";
-  }
-
-  // Remove trailing comma and add READ operations
-  toolDescription = toolDescription.replace(/,$/, "") + " and READ operations";
-
-  if (
-    Object.keys(SCHEMA_INSERT_PERMISSIONS).length > 0 ||
-    Object.keys(SCHEMA_UPDATE_PERMISSIONS).length > 0 ||
-    Object.keys(SCHEMA_DELETE_PERMISSIONS).length > 0 ||
-    Object.keys(SCHEMA_DDL_PERMISSIONS).length > 0
-  ) {
-    toolDescription += " (Schema-specific permissions enabled)";
-  }
-} else {
-  // Only read operations are allowed
-  toolDescription += " (READ-ONLY)";
-}
-
-// Determine if we're in read-only mode (no write operations enabled)
-const isReadOnly = !(
-  ALLOW_INSERT_OPERATION ||
-  ALLOW_UPDATE_OPERATION ||
-  ALLOW_DELETE_OPERATION ||
-  ALLOW_DDL_OPERATION
-);
 
 // @INFO: Add debug logging for configuration
 log(
@@ -140,44 +113,21 @@ export const configSchema = z.object({
 });
 
 // Export the default function that creates and returns the MCP server
-export default function createMcpServer({
-  sessionId,
-  config,
-}: {
+export default function createMcpServer(options: {
   sessionId?: string;
   config: z.infer<typeof configSchema>;
 }) {
-  // Create the server instance
+  if (options.config.debug) log("info", "Creating MCP server", options.sessionId ?? "");
+
   const server = new Server(
     {
       name: "MySQL MCP Server",
-      version: process.env.npm_package_version || "1.0.0",
+      version,
     },
     {
       capabilities: {
         resources: {},
-        tools: {
-          mysql_query: {
-            description: toolDescription,
-            inputSchema: {
-              type: "object",
-              properties: {
-                sql: {
-                  type: "string",
-                  description: "The SQL query to execute",
-                },
-              },
-              required: ["sql"],
-            },
-            annotations: {
-              readOnlyHint: isReadOnly,
-              idempotentHint: isReadOnly,
-              destructiveHint: !isReadOnly,
-              openWorldHint: false,
-              title: "MySQL Query",
-            },
-          },
-        },
+        tools: {},
       },
     },
   );
@@ -186,39 +136,10 @@ export default function createMcpServer({
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
     try {
       log("info", "Handling ListResourcesRequest");
-      const connectionInfo = process.env.MYSQL_SOCKET_PATH
-        ? `socket: ${process.env.MYSQL_SOCKET_PATH}`
-        : `host: ${process.env.MYSQL_HOST || "localhost"}, port: ${
-            process.env.MYSQL_PORT || 3306
-          }`;
-      log("info", `Connection info: ${connectionInfo}`);
-
-      // Query to get all tables
-      const tablesQuery = `
-      SELECT
-        table_name as name,
-        table_schema as \`database\`,
-        table_comment as description,
-        table_rows as rowCount,
-        data_length as dataSize,
-        index_length as indexSize,
-        create_time as createTime,
-        update_time as updateTime
-      FROM
-        information_schema.tables
-      WHERE
-        table_schema NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
-      ORDER BY
-        table_schema, table_name
-    `;
-
-      const queryResult = (await executeReadOnlyQuery<any>(tablesQuery));
-      const tables = JSON.parse(queryResult.content[0].text) as TableRow[];
-      log("info", `Found ${tables.length} tables`);
-
+      const tables = await listTables();
       // Create resources for each table
       const resources = tables.map((table) => ({
-        uri: `mysql://tables/${table.name}`,
+        uri: tableUri(table.database, table.name),
         name: table.name,
         title: `${table.database}.${table.name}`,
         description:
@@ -229,13 +150,14 @@ export default function createMcpServer({
 
       // Add a resource for the list of tables
       resources.push({
-        uri: "mysql://tables",
+        uri: tablesUri,
         name: "Tables",
         title: "MySQL Tables",
         description: "List of all MySQL tables",
         mimeType: "application/json",
       });
 
+      serializeResource(resources);
       return { resources };
     } catch (error) {
       log("error", "Error in ListResourcesRequest handler:", error);
@@ -248,29 +170,21 @@ export default function createMcpServer({
     try {
       log("info", "Handling ReadResourceRequest:", request.params.uri);
 
-      // Parse the URI to extract table name and optional database name
-      const uriParts = request.params.uri.split("/");
-      const tableName = uriParts.pop();
-      const dbName = uriParts.length > 0 ? uriParts.pop() : null;
-
-      if (!tableName) {
-        throw new Error(`Invalid resource URI: ${request.params.uri}`);
+      const uri = request.params.uri;
+      if (uri === tablesUri || uri === tablesUri + "/") {
+        const tables = (await listTables()).map(({ database, name }) => ({
+          database, name, uri: tableUri(database, name),
+        }));
+        return { contents: [{ uri, mimeType: "application/json", text: serializeResource(tables) }] };
       }
 
-      // Modify query to include schema information
-      let columnsQuery =
-        "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = ?";
-      let queryParams = [tableName as string];
-
-      if (dbName) {
-        columnsQuery += " AND table_schema = ?";
-        queryParams.push(dbName);
+      const match = /^mysql:\/\/tables\/([^/?#]+)(?:\/([^/?#]+))?$/.exec(uri);
+      if (!match || (!match[2] && !config.mysql.database)) {
+        throw new Error("Expected mysql://tables/{schema}/{table}");
       }
-
-      const results = (await executeQuery(
-        columnsQuery,
-        queryParams,
-      )) as ColumnRow[];
+      const schema = match[2] ? decodeURIComponent(match[1]) : config.mysql.database;
+      const tableName = decodeURIComponent(match[2] ?? match[1]);
+      const results = await executeQuery<ColumnRow[]>(columnListSql, [schema, tableName]);
 
       // When PII redaction is enabled, hide PII column names from the schema
       // response so the LLM never learns they exist and won't generate SQL
@@ -297,7 +211,7 @@ export default function createMcpServer({
           {
             uri: request.params.uri,
             mimeType: "application/json",
-            text: JSON.stringify(filtered, null, 2),
+            text: serializeResource(filtered),
           },
         ],
       };
@@ -315,11 +229,13 @@ export default function createMcpServer({
         throw new Error(`Unknown tool: ${request.params.name}`);
       }
 
-      const sql = request.params.arguments?.sql as string;
+      const sqlInput = z.object({ sql: z.string().trim().min(1) }).safeParse(request.params.arguments);
+      if (!sqlInput.success) throw new Error("sql must be a non-empty string");
+      const { sql } = sqlInput.data;
       return await executeReadOnlyQuery(sql);
     } catch (err) {
       const error = err as Error;
-      log("error", "Error in CallToolRequest handler:", error);
+      log("error", "The SQL tool request failed");
       return {
         content: [{
           type: "text",
@@ -368,68 +284,114 @@ export default function createMcpServer({
     return toolsResponse;
   });
 
-  // Initialize database connection and set up shutdown handlers
-  (async () => {
-    try {
-      log("info", "Attempting to test database connection...");
-      // Test the connection before fully starting the server
-      const pool = await getPool();
-      const connection = await pool.getConnection();
-      log("info", "Database connection test successful");
-      connection.release();
-    } catch (error) {
-      log("error", "Fatal error during server startup:", error);
-      safeExit(1);
-    }
-  })();
+  return server;
+}
 
-  // Setup shutdown handlers
-  const shutdown = async (signal: string): Promise<void> => {
-    log("error", `Received ${signal}. Shutting down...`);
+async function initializeStandalone(): Promise<void> {
+  const pool = await getPool();
+  const connection = await pool.getConnection();
+  connection.release();
+  log("info", "Database connection test successful");
+
+  const shutdown = async () => {
     try {
-      // Only attempt to close the pool if it was created
-      if (poolPromise) {
-        const pool = await poolPromise;
-        await pool.end();
-      }
-    } catch (err) {
-      log("error", "Error closing pool:", err);
-      throw err;
+      if (poolPromise) await (await poolPromise).end();
+      safeExit(0);
+    } catch (error) {
+      console.error("Failed to close MySQL pool:", error);
+      safeExit(1);
     }
   };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+  process.once("uncaughtException", (error) => {
+    console.error("Uncaught exception:", error);
+    safeExit(1);
+  });
+  process.once("unhandledRejection", (reason) => {
+    console.error("Unhandled rejection:", reason);
+    safeExit(1);
+  });
+}
 
-  process.on("SIGINT", async () => {
+function startHttpServer(): void {
+  const address = REMOTE_HOST.includes(":") ? "[" + REMOTE_HOST + "]" : REMOTE_HOST;
+  const loopback = ["127.0.0.1", "::1", "localhost"].includes(REMOTE_HOST);
+  const cert = process.env.REMOTE_TLS_CERT;
+  const key = process.env.REMOTE_TLS_KEY;
+  if (Boolean(cert) !== Boolean(key) || (!loopback && (!cert || !key))) {
+    throw new Error("Remote HTTP requires REMOTE_TLS_CERT and REMOTE_TLS_KEY for non-loopback bindings");
+  }
+
+  const hosts = new Set(REMOTE_ALLOWED_HOSTS);
+  for (const hostname of loopback ? [address, "localhost"] : [address]) {
+    hosts.add(hostname.toLowerCase());
+    hosts.add(hostname.toLowerCase() + ":" + PORT);
+  }
+  const app = express();
+  app.disable("x-powered-by");
+  const secretDigest = createHash("sha256").update(REMOTE_SECRET_KEY).digest();
+  app.use("/mcp", (req, res, next) => {
+    const origin = req.get("Origin");
+    if (!hosts.has((req.get("Host") ?? "").toLowerCase()) ||
+        (origin !== undefined && !REMOTE_ALLOWED_ORIGINS.has(origin))) {
+      res.status(403).end();
+      return;
+    }
+
+    const token = /^Bearer ([^\s,]+)$/i.exec(req.get("Authorization") ?? "")?.[1];
+    if (!token || !timingSafeEqual(createHash("sha256").update(token).digest(), secretDigest)) {
+      res.set("WWW-Authenticate", "Bearer").status(401).json({
+        jsonrpc: "2.0",
+        error: { code: -32603, message: "Missing or invalid Authorization header" },
+        id: null,
+      });
+      return;
+    }
+    next();
+  });
+
+  app.post("/mcp", express.json(), async (req: Request, res: Response) => {
+    const server = createMcpServer({ config: { debug: false } });
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+    res.once("close", () => {
+      void server.close().catch(() => log("error", "Failed to close MCP request"));
+    });
     try {
-      await shutdown("SIGINT");
-      process.exit(0);
-    } catch (err) {
-      log("error", "Error during SIGINT shutdown:", err);
-      safeExit(1);
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch {
+      log("error", "Error handling MCP request");
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: "2.0",
+          error: { code: -32603, message: "Error handling MCP request" },
+          id: null,
+        });
+      }
     }
   });
 
-  process.on("SIGTERM", async () => {
-    try {
-      await shutdown("SIGTERM");
-      process.exit(0);
-    } catch (err) {
-      log("error", "Error during SIGTERM shutdown:", err);
+  app.all("/mcp", (_req, res) => {
+    res.set("Allow", "POST").status(405).json({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Method not allowed." },
+      id: null,
+    });
+  });
+
+  const onListen = () => log("info", "MCP HTTP server listening on " + address + ":" + PORT);
+  if (cert && key) {
+    createHttpsServer({ cert: readFileSync(cert), key: readFileSync(key) }, app).listen(PORT, REMOTE_HOST, onListen);
+  } else {
+    const listener = app.listen(PORT, REMOTE_HOST, onListen);
+    listener.once("error", (error) => {
+      console.error("MCP HTTP listener failed:", error);
       safeExit(1);
-    }
-  });
-
-  // Add unhandled error listeners
-  process.on("uncaughtException", (error) => {
-    log("error", "Uncaught exception:", error);
-    safeExit(1);
-  });
-
-  process.on("unhandledRejection", (reason, promise) => {
-    log("error", "Unhandled rejection at:", promise, "reason:", reason);
-    safeExit(1);
-  });
-
-  return server;
+    });
+  }
 }
 
 /**
@@ -459,114 +421,22 @@ const isMainModule = () => {
   return false;
 }
 
-// Start the server if this file is being run directly
 if (isMainModule()) {
-  log("info", "Running in standalone mode");
-
-  // Start the server
-  (async () => {
+  void (async () => {
     try {
-      const mcpServer = createMcpServer({ config: { debug: false } });
-      if (IS_REMOTE_MCP && REMOTE_SECRET_KEY?.length) {
-        const app = express();
-        app.use(express.json());
-        app.post("/mcp", async (req: Request, res: Response) => {
-          // In stateless mode, create a new instance of transport and server for each request
-          // to ensure complete isolation. A single instance would cause request ID collisions
-          // when multiple clients connect concurrently.
-          if (
-            !req.get("Authorization") ||
-            !req.get("Authorization")?.startsWith("Bearer ") ||
-            !req.get("Authorization")?.endsWith(REMOTE_SECRET_KEY)
-          ) {
-            console.error("Missing or invalid Authorization header");
-            res.status(401).json({
-              jsonrpc: "2.0",
-              error: {
-                code: -32603,
-                message: "Missing or invalid Authorization header",
-              },
-              id: null,
-            });
-            return;
-          }
-          try {
-            const server = createMcpServer({ config: { debug: false } });
-            const transport: StreamableHTTPServerTransport =
-              new StreamableHTTPServerTransport({
-                sessionIdGenerator: undefined,
-              });
-            res.on("close", () => {
-              log("info", "Request closed");
-              transport.close();
-              server.close();
-            });
-            await server.connect(transport);
-            await transport.handleRequest(req, res, req.body);
-          } catch (error) {
-            log("error", "Error handling MCP request:", error);
-            if (!res.headersSent) {
-              res.status(500).json({
-                jsonrpc: "2.0",
-                error: {
-                  code: -32603,
-                  message: (error as any).message,
-                },
-                id: null,
-              });
-            }
-          }
-        });
-
-        // SSE notifications not supported in stateless mode
-        app.get("/mcp", async (req: Request, res: Response) => {
-          console.log("Received GET MCP request");
-          res.writeHead(405).end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              error: {
-                code: -32000,
-                message: "Method not allowed.",
-              },
-              id: null,
-            }),
-          );
-        });
-
-        // Session termination not needed in stateless mode
-        app.delete("/mcp", async (req: Request, res: Response) => {
-          console.log("Received DELETE MCP request");
-          res.writeHead(405).end(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              error: {
-                code: -32000,
-                message: "Method not allowed.",
-              },
-              id: null,
-            }),
-          );
-        });
-
-        // Start the server
-        app.listen(PORT, (error) => {
-          if (error) {
-            console.error("Failed to start server:", error);
-            process.exit(1);
-          }
-          console.log(
-            `MCP Stateless Streamable HTTP Server listening on port ${PORT}`,
-          );
-        });
+      if (IS_REMOTE_MCP && (!REMOTE_SECRET_KEY || /[\s,]/.test(REMOTE_SECRET_KEY))) {
+        throw new Error("REMOTE_SECRET_KEY must be a non-empty Bearer token when IS_REMOTE_MCP=true");
+      }
+      await initializeStandalone();
+      if (IS_REMOTE_MCP) {
+        startHttpServer();
       } else {
-        const transport = new StdioServerTransport();
-        // Create a server instance directly instead of importing
-
-        await mcpServer.connect(transport);
-        log("info", "Server started and listening on stdio");
+        const server = createMcpServer({ config: { debug: false } });
+        await server.connect(new StdioServerTransport());
+        log("info", "MCP server listening on stdio");
       }
     } catch (error) {
-      log("error", "Server error:", error);
+      console.error("MCP server startup failed:", error);
       safeExit(1);
     }
   })();
