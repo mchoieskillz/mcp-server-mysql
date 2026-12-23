@@ -140,10 +140,8 @@ describe("findPIIColumnReferences", () => {
   });
 
   describe("safe behaviour on parser failure", () => {
-    it("returns [] when SQL fails to parse instead of throwing", () => {
-      // Fail-open matches the convention in `containsSelectStar`: the
-      // downstream executor surfaces the parse error in its normal path.
-      expect(find("THIS IS NOT VALID SQL ;;;")).toEqual([]);
+    it("rejects unparseable SQL", () => {
+      expect(() => findPIIColumnReferences("not a SQL statement", () => false)).toThrow("Parsing failed");
     });
   });
 });

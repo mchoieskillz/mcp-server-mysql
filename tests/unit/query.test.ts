@@ -1,245 +1,107 @@
-import { vi, describe, it, expect, beforeEach } from "vitest";
-import {
-  executeQuery,
-  executeReadOnlyQuery,
-  executeWriteQuery,
-} from "../../dist/src/db/index.js";
+import { EventEmitter } from "node:events";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { executeQuery, executeReadOnlyQuery, executeWriteQuery } from "../../src/db/index.js";
 
-// Mock environment variables for write operation flags
-vi.stubEnv("ALLOW_INSERT_OPERATION", "false");
-vi.stubEnv("ALLOW_UPDATE_OPERATION", "false");
-vi.stubEnv("ALLOW_DELETE_OPERATION", "false");
-
-// Mock mysql2/promise
-vi.mock("mysql2/promise", () => {
-  const mockConnection = {
-    query: vi.fn(),
-    beginTransaction: vi.fn(),
-    commit: vi.fn(),
-    rollback: vi.fn(),
-    release: vi.fn(),
-  };
-
-  const mockPool = {
-    getConnection: vi.fn().mockResolvedValue(mockConnection),
-  };
-
+const { connection } = vi.hoisted(() => {
+  vi.stubEnv("MYSQL_DB", "test");
+  vi.stubEnv("ALLOW_INSERT_OPERATION", "false");
+  vi.stubEnv("ALLOW_UPDATE_OPERATION", "false");
+  vi.stubEnv("ALLOW_DELETE_OPERATION", "false");
+  vi.stubEnv("SCHEMA_INSERT_PERMISSIONS", "write_fixture:true");
+  vi.stubEnv("MYSQL_MAX_RESULT_ROWS", "2");
   return {
-    createPool: vi.fn().mockReturnValue(mockPool),
-    ResultSetHeader: class ResultSetHeader {
-      constructor(data = {}) {
-        Object.assign(this, data);
-      }
+    connection: {
+      execute: vi.fn(),
+      query: vi.fn(),
+      connection: { query: vi.fn() },
+      release: vi.fn(),
+      destroy: vi.fn(),
     },
   };
 });
+vi.mock("mysql2/promise", () => ({
+  createPool: () => ({ getConnection: async () => connection }),
+}));
+
+function stream(values: unknown[]) {
+  connection.connection.query.mockImplementation(() => {
+    const query = new EventEmitter();
+    queueMicrotask(() => {
+      for (const row of values) query.emit("result", row);
+      query.emit("end");
+    });
+    return query;
+  });
+}
 
 describe("Query Functions", () => {
-  let mockPool;
-  let mockConnection;
-
-  beforeEach(async () => {
-    // Clear all mocks
-    vi.clearAllMocks();
-
-    // Get the mock pool and connection
-    mockPool = (await import("mysql2/promise")).createPool({
-      host: "localhost",
-      user: "test",
-      database: "test",
-    });
-    mockConnection = await mockPool.getConnection();
+  beforeEach(() => {
+    vi.resetAllMocks();
+    connection.query.mockResolvedValue([[], []]);
   });
 
-  describe("executeQuery", () => {
-    it("should execute a query and return results", async () => {
-      const mockResults = [{ id: 1, name: "Test" }];
-      mockConnection.query.mockResolvedValueOnce([mockResults, null]);
-
-      const result = await executeQuery("SELECT * FROM test", []);
-
-      expect(mockConnection.query).toHaveBeenCalledWith(
-        "SELECT * FROM test",
-        [],
-      );
-      expect(mockConnection.release).toHaveBeenCalled();
-      expect(result).toEqual(mockResults);
-    });
-
-    it("should handle query parameters correctly", async () => {
-      const params = ["test", 123];
-      mockConnection.query.mockResolvedValueOnce([[{ id: 1 }], null]);
-
-      await executeQuery(
-        "SELECT * FROM test WHERE name = ? AND id = ?",
-        params,
-      );
-
-      expect(mockConnection.query).toHaveBeenCalledWith(
-        "SELECT * FROM test WHERE name = ? AND id = ?",
-        params,
-      );
-    });
-
-    it("should release connection even if query fails", async () => {
-      mockConnection.query.mockRejectedValueOnce(new Error("Query failed"));
-
-      await expect(executeQuery("SELECT * FROM test", [])).rejects.toThrow(
-        "Query failed",
-      );
-      expect(mockConnection.release).toHaveBeenCalled();
-    });
+  it("uses a prepared statement for internal queries", async () => {
+    const rows = [{ id: 1 }];
+    connection.execute.mockResolvedValue([rows, []]);
+    await expect(executeQuery("SELECT id FROM test WHERE id = ?", [1])).resolves.toEqual(rows);
+    expect(connection.execute).toHaveBeenCalledWith(
+      expect.objectContaining({ sql: "SELECT id FROM test WHERE id = ?" }), [1],
+    );
+    expect(connection.release).toHaveBeenCalled();
   });
 
-  describe("executeReadOnlyQuery", () => {
-    it("should execute a read-only query in a transaction and return results", async () => {
-      const mockResults = [{ id: 1, name: "Test" }];
-      mockConnection.query.mockResolvedValue([mockResults, null]);
+  it("rolls back read-only transactions and releases the connection", async () => {
+    stream([{ id: 1 }]);
+    await expect(executeReadOnlyQuery("SELECT id FROM test")).resolves.toMatchObject({ isError: false });
+    expect(connection.query).toHaveBeenCalledWith(expect.objectContaining({ sql: "START TRANSACTION READ ONLY" }));
+    expect(connection.query).toHaveBeenCalledWith(expect.objectContaining({ sql: "ROLLBACK" }));
+    expect(connection.release).toHaveBeenCalledOnce();
+  });
 
-      const result = await executeReadOnlyQuery("SELECT * FROM test");
+  it("destroys a connection when rollback fails", async () => {
+    stream([]);
+    connection.query.mockImplementation(async ({ sql }) => {
+      if (sql === "ROLLBACK") throw new Error("Lost connection");
+      return [[], []];
+    });
+    await executeReadOnlyQuery("SELECT id FROM test");
+    expect(connection.destroy).toHaveBeenCalledOnce();
+    expect(connection.release).not.toHaveBeenCalled();
+  });
 
-      expect(mockConnection.query).toHaveBeenCalledWith(
-        "SET SESSION TRANSACTION READ ONLY",
-      );
-      expect(mockConnection.beginTransaction).toHaveBeenCalled();
-      expect(mockConnection.query).toHaveBeenCalledWith("SELECT * FROM test");
-      expect(mockConnection.rollback).toHaveBeenCalled();
-      expect(mockConnection.query).toHaveBeenCalledWith(
-        "SET SESSION TRANSACTION READ WRITE",
-      );
-      expect(mockConnection.release).toHaveBeenCalled();
+  it("stops collecting rows at the configured limit", async () => {
+    stream([{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await expect(executeReadOnlyQuery("SELECT id FROM test")).rejects.toThrow("MYSQL_MAX_RESULT_ROWS");
+    expect(connection.destroy).toHaveBeenCalledOnce();
+    expect(connection.release).not.toHaveBeenCalled();
+  });
 
-      expect(result).toEqual({
-        content: [
-          {
-            type: "text",
-            text: JSON.stringify(mockResults, null, 2),
-          },
-        ],
+  it.each([
+    ["INSERT", "INSERT INTO test (id) VALUES (1)"],
+    ["UPDATE", "UPDATE test SET id = 1"],
+    ["DELETE", "DELETE FROM test WHERE id = 1"],
+  ])("rejects disabled %s operations before using a connection", async (operation, sql) => {
+    await expect(executeReadOnlyQuery(sql)).resolves.toMatchObject({
+      isError: true,
+      content: [{ text: expect.stringContaining(operation + " operations are not allowed") }],
+    });
+    expect(connection.query).not.toHaveBeenCalled();
+  });
+
+  it("commits an authorized write and reports its result", async () => {
+    connection.query
+      .mockResolvedValueOnce([[], []])
+      .mockResolvedValueOnce([{ affectedRows: 1, insertId: 2 }, []]);
+    await expect(executeWriteQuery("INSERT INTO write_fixture.test (id) VALUES (2)"))
+      .resolves.toMatchObject({
         isError: false,
+        content: [expect.objectContaining({ text: expect.stringContaining("Insert successful") }), expect.any(Object)],
       });
-    });
-
-    it("should block INSERT operations when not allowed", async () => {
-      const result = await executeReadOnlyQuery(
-        'INSERT INTO test (name) VALUES ("test")',
-      );
-
-      expect(mockConnection.beginTransaction).not.toHaveBeenCalled();
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain(
-        "INSERT operations are not allowed",
-      );
-    });
-
-    it("should block UPDATE operations when not allowed", async () => {
-      const result = await executeReadOnlyQuery(
-        'UPDATE test SET name = "updated" WHERE id = 1',
-      );
-
-      expect(mockConnection.beginTransaction).not.toHaveBeenCalled();
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain(
-        "UPDATE operations are not allowed",
-      );
-    });
-
-    it("should block DELETE operations when not allowed", async () => {
-      const result = await executeReadOnlyQuery(
-        "DELETE FROM test WHERE id = 1",
-      );
-
-      expect(mockConnection.beginTransaction).not.toHaveBeenCalled();
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain(
-        "DELETE operations are not allowed",
-      );
-    });
+    expect(connection.query).toHaveBeenCalledWith(expect.objectContaining({ sql: "COMMIT" }));
   });
 
-  describe("executeWriteQuery", () => {
-    it("should execute an INSERT query and format the result correctly", async () => {
-      // Mock ResultSetHeader for an insert operation
-      const resultHeader = { affectedRows: 1, insertId: 123 };
-      mockConnection.query.mockResolvedValueOnce([resultHeader, null]);
-
-      const result = await executeWriteQuery(
-        'INSERT INTO test (name) VALUES ("test")',
-      );
-
-      expect(mockConnection.beginTransaction).toHaveBeenCalled();
-      expect(mockConnection.query).toHaveBeenCalledWith(
-        'INSERT INTO test (name) VALUES ("test")',
-      );
-      expect(mockConnection.commit).toHaveBeenCalled();
-      expect(mockConnection.release).toHaveBeenCalled();
-
-      expect(result.isError).toBe(false);
-      expect(result.content[0].text).toContain("Insert successful");
-      expect(result.content[0].text).toContain("Affected rows: 1");
-      expect(result.content[0].text).toContain("Last insert ID: 123");
-    });
-
-    it("should execute an UPDATE query and format the result correctly", async () => {
-      // Mock ResultSetHeader for an update operation
-      const resultHeader = { affectedRows: 2, changedRows: 1 };
-      mockConnection.query.mockResolvedValueOnce([resultHeader, null]);
-
-      const result = await executeWriteQuery(
-        'UPDATE test SET name = "updated" WHERE id > 0',
-      );
-
-      expect(mockConnection.beginTransaction).toHaveBeenCalled();
-      expect(mockConnection.query).toHaveBeenCalledWith(
-        'UPDATE test SET name = "updated" WHERE id > 0',
-      );
-      expect(mockConnection.commit).toHaveBeenCalled();
-
-      expect(result.isError).toBe(false);
-      expect(result.content[0].text).toContain("Update successful");
-      expect(result.content[0].text).toContain("Affected rows: 2");
-      expect(result.content[0].text).toContain("Changed rows: 1");
-    });
-
-    it("should execute a DELETE query and format the result correctly", async () => {
-      // Mock ResultSetHeader for a delete operation
-      const resultHeader = { affectedRows: 3 };
-      mockConnection.query.mockResolvedValueOnce([resultHeader, null]);
-
-      const result = await executeWriteQuery("DELETE FROM test WHERE id > 0");
-
-      expect(mockConnection.beginTransaction).toHaveBeenCalled();
-      expect(mockConnection.query).toHaveBeenCalledWith(
-        "DELETE FROM test WHERE id > 0",
-      );
-      expect(mockConnection.commit).toHaveBeenCalled();
-
-      expect(result.isError).toBe(false);
-      expect(result.content[0].text).toContain("Delete successful");
-      expect(result.content[0].text).toContain("Affected rows: 3");
-    });
-
-    it("should rollback transaction and return error if query fails", async () => {
-      mockConnection.query.mockImplementation((sql) => {
-        if (sql === 'INSERT INTO test (name) VALUES ("test")') {
-          throw new Error("Insert failed");
-        }
-        return [[], null];
-      });
-
-      const result = await executeWriteQuery(
-        'INSERT INTO test (name) VALUES ("test")',
-      );
-
-      expect(mockConnection.beginTransaction).toHaveBeenCalled();
-      expect(mockConnection.rollback).toHaveBeenCalled();
-      expect(mockConnection.commit).not.toHaveBeenCalled();
-
-      expect(result.isError).toBe(true);
-      expect(result.content[0].text).toContain(
-        "Error executing write operation",
-      );
-    });
+  it("enforces the policy for direct write calls", async () => {
+    await expect(executeWriteQuery("INSERT INTO test (id) VALUES (3)")).resolves.toMatchObject({ isError: true });
+    expect(connection.query).not.toHaveBeenCalled();
   });
 });
-

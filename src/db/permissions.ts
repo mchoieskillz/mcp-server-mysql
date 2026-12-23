@@ -7,48 +7,30 @@ import {
   SCHEMA_DDL_PERMISSIONS,
   SCHEMA_INSERT_PERMISSIONS,
   SCHEMA_UPDATE_PERMISSIONS,
+  isMultiDbMode,
 } from "../config/index.js";
 
-// Schema permission checking functions
-function isInsertAllowedForSchema(schema: string | null): boolean {
-  if (!schema) {
-    return ALLOW_INSERT_OPERATION;
-  }
-  return schema in SCHEMA_INSERT_PERMISSIONS
-    ? SCHEMA_INSERT_PERMISSIONS[schema]
-    : ALLOW_INSERT_OPERATION;
+const allowGlobalWrites = !isMultiDbMode || process.env.MULTI_DB_WRITE_MODE === "true";
+
+export const writePermissions = {
+  insert: [SCHEMA_INSERT_PERMISSIONS, ALLOW_INSERT_OPERATION],
+  update: [SCHEMA_UPDATE_PERMISSIONS, ALLOW_UPDATE_OPERATION],
+  delete: [SCHEMA_DELETE_PERMISSIONS, ALLOW_DELETE_OPERATION],
+  ddl: [SCHEMA_DDL_PERMISSIONS, ALLOW_DDL_OPERATION],
+} as const;
+
+export type WritePermission = keyof typeof writePermissions;
+
+export function isWriteAllowed(permission: WritePermission, schema: string): boolean {
+  const [overrides, globallyAllowed] = writePermissions[permission];
+  // A deny also applies when server settings make schema names case-insensitive.
+  if (Object.entries(overrides).some(([name, allowed]) =>
+    !allowed && name.toLowerCase() === schema.toLowerCase(),
+  )) return false;
+  return Object.hasOwn(overrides, schema) ? overrides[schema] : allowGlobalWrites && globallyAllowed;
 }
 
-function isUpdateAllowedForSchema(schema: string | null): boolean {
-  if (!schema) {
-    return ALLOW_UPDATE_OPERATION;
-  }
-  return schema in SCHEMA_UPDATE_PERMISSIONS
-    ? SCHEMA_UPDATE_PERMISSIONS[schema]
-    : ALLOW_UPDATE_OPERATION;
+export function hasWritePermissions(permission: WritePermission): boolean {
+  const [overrides, globallyAllowed] = writePermissions[permission];
+  return Object.values(overrides).some(Boolean) || (allowGlobalWrites && globallyAllowed);
 }
-
-function isDeleteAllowedForSchema(schema: string | null): boolean {
-  if (!schema) {
-    return ALLOW_DELETE_OPERATION;
-  }
-  return schema in SCHEMA_DELETE_PERMISSIONS
-    ? SCHEMA_DELETE_PERMISSIONS[schema]
-    : ALLOW_DELETE_OPERATION;
-}
-
-function isDDLAllowedForSchema(schema: string | null): boolean {
-  if (!schema) {
-    return ALLOW_DDL_OPERATION;
-  }
-  return schema in SCHEMA_DDL_PERMISSIONS
-    ? SCHEMA_DDL_PERMISSIONS[schema]
-    : ALLOW_DDL_OPERATION;
-}
-
-export {
-  isInsertAllowedForSchema,
-  isUpdateAllowedForSchema,
-  isDeleteAllowedForSchema,
-  isDDLAllowedForSchema,
-};

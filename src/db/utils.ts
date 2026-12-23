@@ -1,53 +1,6 @@
-import { isMultiDbMode } from "./../config/index.js";
-import { log } from "./../utils/index.js";
 import SqlParser, { AST } from "node-sql-parser";
 
-const { Parser } = SqlParser;
-const parser = new Parser();
-
-// Extract schema from SQL query using the AST parser for accuracy.
-// Previous regex-based extraction could be bypassed with SQL comments
-// (e.g. USE/**/schema_name) which allowed schema permission checks to
-// fall through to the global default.
-function extractSchemaFromQuery(sql: string): string | null {
-  // Default schema from environment
-  const defaultSchema = process.env.MYSQL_DB || null;
-
-  // If we have a default schema and not in multi-DB mode, return it
-  if (defaultSchema && !isMultiDbMode) {
-    return defaultSchema;
-  }
-
-  // Use the AST parser to reliably extract schema information
-  try {
-    const astOrArray: AST | AST[] = parser.astify(sql, { database: "mysql" });
-    const statements = Array.isArray(astOrArray) ? astOrArray : [astOrArray];
-
-    for (const stmt of statements) {
-      // Case 1: USE database statement
-      if (stmt.type === "use" && (stmt as any).db) {
-        return (stmt as any).db;
-      }
-
-      // Case 2: database.table notation in FROM/INTO clauses
-      const tables = (stmt as any).table || (stmt as any).from;
-      if (Array.isArray(tables)) {
-        for (const t of tables) {
-          if (t.db) {
-            return t.db;
-          }
-        }
-      } else if (tables && typeof tables === "object" && tables.db) {
-        return tables.db;
-      }
-    }
-  } catch (err: any) {
-    log("error", "Failed to parse SQL for schema extraction:", err.message);
-  }
-
-  // Return default if we couldn't find a schema in the query
-  return defaultSchema;
-}
+const parser = new SqlParser.Parser();
 
 /**
  * MySQL EXPLAIN accepts optional modifiers between EXPLAIN and the statement:
@@ -67,23 +20,38 @@ function stripExplainModifiers(sql: string): string {
   return sql.replace(EXPLAIN_MODIFIER_RE, "$1");
 }
 
-async function getQueryTypes(query: string): Promise<string[]> {
-  try {
-    log("info", "Parsing SQL query: ", query);
-    // Strip unsupported EXPLAIN modifiers (ANALYZE, FORMAT=…, EXTENDED, PARTITIONS)
-    // before parsing so node-sql-parser can handle them.
-    const normalised = stripExplainModifiers(query);
-    // Parse into AST or array of ASTs - only specify the database type
-    const astOrArray: AST | AST[] = parser.astify(normalised, { database: "mysql" });
-    const statements = Array.isArray(astOrArray) ? astOrArray : [astOrArray];
+// A small grammar for metadata statements that the parser cannot represent.
+const identifier = String.raw`(?:[a-zA-Z_][a-zA-Z_0-9$]*|\x60(?:[^\x60]|\x60\x60)+\x60)`;
+const qualifiedName = identifier + String.raw`(?:\s*\.\s*` + identifier + ')?';
+const metadataFallback = new RegExp(
+  String.raw`^(?:SHOW\s+(?:(?:FULL\s+)?(?:COLUMNS|FIELDS|INDEX(?:ES)?|KEYS)\s+(?:FROM|IN)\s+` +
+    qualifiedName + String.raw`(?:\s+(?:FROM|IN)\s+` + identifier + String.raw`)?|(?:FULL\s+)?TABLES(?:\s+(?:FROM|IN)\s+` +
+    identifier + String.raw`)?|TABLE\s+STATUS(?:\s+(?:FROM|IN)\s+` + identifier +
+    String.raw`)?|DATABASES|SCHEMAS|CHARACTER\s+SET|CHARSET|COLLATION)|(?:DESCRIBE|DESC|EXPLAIN)\s+` +
+    qualifiedName + String.raw`)\s*;?\s*$`,
+  "i",
+);
 
-    // Map each statement to its lowercased type (e.g., 'select', 'update', 'insert', 'delete', etc.)
-    return statements.map((stmt) => stmt.type?.toLowerCase() ?? "unknown");
-  } catch (err: any) {
-    log("error", "sqlParser error, query: ", query);
-    log("error", "Error parsing SQL query:", err);
-    throw new Error(`Parsing failed: ${err.message}`);
+export type ParsedStatement = AST | { type: "show" | "desc" };
+
+function parseSql(sql: string): ParsedStatement[] {
+  // MySQL server-side and optimizer comments can change statement semantics.
+  if (/\/\*(?:!|\+|M!)/i.test(sql)) {
+    throw new Error("SQL directives in comments are not supported");
   }
+  try {
+    const result = parser.astify(stripExplainModifiers(sql), { database: "mysql" });
+    return Array.isArray(result) ? result : [result];
+  } catch {
+    if (metadataFallback.test(sql.trim())) {
+      return [{ type: /^\s*SHOW\b/i.test(sql) ? "show" : "desc" }];
+    }
+    throw new Error("Parsing failed: unsupported or invalid MySQL statement");
+  }
+}
+
+async function getQueryTypes(query: string): Promise<string[]> {
+  return parseSql(query).map((stmt) => stmt.type);
 }
 
 /**
@@ -91,20 +59,10 @@ async function getQueryTypes(query: string): Promise<string[]> {
  * including inside subqueries. Aggregate forms like `COUNT(*)` are *not*
  * flagged because the parser represents those as a `star`-typed expression
  * argument rather than a `column_ref` with column `"*"`.
- *
- * Returns false (i.e. allows the query through) if the SQL fails to parse —
- * downstream `executeQuery` will surface the parse error in its normal error
- * path. We don't want a parser hiccup to block otherwise valid queries here.
  */
-function containsSelectStar(sql: string): boolean {
-  let astOrArray: AST | AST[];
-  try {
-    astOrArray = parser.astify(sql, { database: "mysql" });
-  } catch {
-    return false;
-  }
-  const statements = Array.isArray(astOrArray) ? astOrArray : [astOrArray];
-  return statements.some((stmt) => nodeHasColumnStar(stmt));
+function containsSelectStar(sql: string | ParsedStatement[]): boolean {
+  const statements = typeof sql === "string" ? parseSql(sql) : sql;
+  return statements.some(nodeHasColumnStar);
 }
 
 function nodeHasColumnStar(node: unknown): boolean {
@@ -141,24 +99,14 @@ export interface PIIColumnReference {
  * HAVING, ORDER BY, subqueries, CTEs, and `INSERT ... SELECT` because we
  * recurse into every nested object/array regardless of key name.
  *
- * Returns `[]` on parse failure (fail-open, matching `containsSelectStar`).
- * Downstream `executeQuery` will surface the parse error in its normal path;
- * we don't want a parser hiccup here to block otherwise valid queries.
- *
  * Duplicates are de-duplicated on `table`+`column` so the rejection message
  * stays compact when a column is referenced multiple times.
  */
 function findPIIColumnReferences(
-  sql: string,
+  sql: string | ParsedStatement[],
   isPII: (column: string) => boolean,
 ): PIIColumnReference[] {
-  let astOrArray: AST | AST[];
-  try {
-    astOrArray = parser.astify(sql, { database: "mysql" });
-  } catch {
-    return [];
-  }
-  const statements = Array.isArray(astOrArray) ? astOrArray : [astOrArray];
+  const statements = typeof sql === "string" ? parseSql(sql) : sql;
   const seen = new Set<string>();
   const hits: PIIColumnReference[] = [];
   for (const stmt of statements) {
@@ -245,10 +193,9 @@ const EXPLAIN_TABLE_RE =
  * references to `information_schema` or `mysql` anywhere in the query,
  * including inside subqueries and joins).
  *
- * On parse failure with no textual match, returns `{ kind: null }` — the
- * downstream executor will reject or surface the parse error normally.
  */
-function isIntrospectionQuery(sql: string): IntrospectionResult {
+function isIntrospectionQuery(sql: string, statements = parseSql(sql)): IntrospectionResult {
+  sql = stripExplainModifiers(sql);
   const showMatch = sql.match(SHOW_INTROSPECTION_RE);
   if (showMatch) {
     const keyword = showMatch[1].toUpperCase().replace(/\s+/g, " ");
@@ -282,13 +229,6 @@ function isIntrospectionQuery(sql: string): IntrospectionResult {
     return { kind: "describe" };
   }
 
-  let astOrArray: AST | AST[];
-  try {
-    astOrArray = parser.astify(sql, { database: "mysql" });
-  } catch {
-    return { kind: null };
-  }
-  const statements = Array.isArray(astOrArray) ? astOrArray : [astOrArray];
   for (const stmt of statements) {
     const kind = findIntrospectionKind(stmt);
     if (kind) return { kind };
@@ -351,7 +291,7 @@ function findIntrospectionKind(node: unknown): IntrospectionKind | null {
 }
 
 export {
-  extractSchemaFromQuery,
+  parseSql,
   getQueryTypes,
   containsSelectStar,
   findPIIColumnReferences,

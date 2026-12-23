@@ -8,23 +8,14 @@ const ENABLE_LOGGING =
 export function log(type: LogType = "info", ...args: any[]): void {
   if (!ENABLE_LOGGING) return;
 
-  switch (type) {
-    case "info":
-      console.info(...args);
-      break;
-    case "error":
-      console.error(...args);
-      break;
-    default:
-      console.log(...args);
-  }
+  console.error(type === "error" ? "[error]" : "[info]", ...args);
 }
 
 // Function to parse schema-specific permissions from environment variables
 export function parseSchemaPermissions(
   permissionsString?: string,
 ): SchemaPermissions {
-  const permissions: SchemaPermissions = {};
+  const permissions: SchemaPermissions = Object.create(null);
 
   if (!permissionsString) {
     return permissions;
@@ -60,114 +51,76 @@ export function parseMySQLConnectionString(
 ): MySQLConnectionConfig {
   const config: MySQLConnectionConfig = {};
 
-  // Remove 'mysql' command at the start if present
-  let cleanedString = connectionString.trim().replace(/^mysql\s+/, '');
+  const input = connectionString.trim().replace(/^mysql(?:\s+|$)/, "");
+  const tokens: string[] = [];
+  let token = "";
+  let quote: string | undefined;
 
-  // Parse flags and options
-  const tokens = [];
-  let currentToken = '';
-  let inQuotes = false;
-  let quoteChar: string | null = null;
-
-  for (let i = 0; i < cleanedString.length; i++) {
-    const char = cleanedString[i];
-
-    if ((char === '"' || char === "'") && (!inQuotes || char === quoteChar)) {
-      // Toggle quote state without adding the quote character
-      inQuotes = !inQuotes;
-      quoteChar = inQuotes ? char : null;
-    } else if (char === ' ' && !inQuotes) {
-      if (currentToken) {
-        tokens.push(currentToken);
-        currentToken = '';
-      }
+  for (let i = 0; i < input.length; i++) {
+    const char = input[i];
+    const next = input[i + 1];
+    if (char === "\\" && next && (next === quote || next === "\\" || (!quote && /[\s'"]/.test(next)))) {
+      token += next;
+      i++;
+    } else if (char === quote) {
+      quote = undefined;
+    } else if (!quote && (char === '"' || char === "'")) {
+      quote = char;
+    } else if (!quote && /\s/.test(char)) {
+      if (token) tokens.push(token);
+      token = "";
     } else {
-      currentToken += char;
+      token += char;
     }
   }
+  if (quote) throw new Error("Unclosed quote in MYSQL_CONNECTION_STRING");
+  if (token) tokens.push(token);
 
-  if (currentToken) {
-    tokens.push(currentToken);
-  }
-
-  // Process tokens
+  const options = new Map([
+    ["h", "host"], ["host", "host"],
+    ["P", "port"], ["port", "port"],
+    ["u", "user"], ["user", "user"],
+    ["S", "socketPath"], ["socket", "socketPath"],
+    ["p", "password"], ["password", "password"],
+    ["D", "database"], ["database", "database"],
+    ["default-auth", null], ["ssl-mode", null],
+    ["ssl-ca", null], ["ssl-cert", null], ["ssl-key", null],
+  ] as const);
+  let positionalOnly = false;
   for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i];
-
-    // Check for combined short options (e.g., -uUSER, -pPASS, -hHOST, -PPORT)
-    if (token.startsWith('-') && !token.startsWith('--')) {
-      const flag = token[1];
-      let value = token.substring(2);
-
-      // If no value attached, check next token
-      if (!value && i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) {
-        value = tokens[i + 1];
-        i++;
-      }
-
-      switch (flag) {
-        case 'h':
-          config.host = value;
-          break;
-        case 'P': {
-          const port = parseInt(value, 10);
-          if (Number.isNaN(port) || !Number.isFinite(port) || port < 1 || port > 65535) {
-            throw new Error(`Invalid port: ${value}`);
-          }
-          config.port = port;
-          break;
-        }
-        case 'u':
-          config.user = value;
-          break;
-        case 'p':
-          config.password = value;
-          break;
-        case 'S':
-          config.socketPath = value;
-          break;
-      }
+    const arg = tokens[i];
+    if (positionalOnly || !arg.startsWith("-")) {
+      config.database = arg;
+      continue;
     }
-    // Check for long options (e.g., --host=HOST, --port=PORT)
-    else if (token.startsWith('--')) {
-      const [flag, ...valueParts] = token.substring(2).split('=');
-      let value = valueParts.join('=');
-
-      // If no value with =, check next token
-      if (!value && i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) {
-        value = tokens[i + 1];
-        i++;
-      }
-
-      switch (flag) {
-        case 'host':
-          config.host = value;
-          break;
-        case 'port': {
-          const port = parseInt(value, 10);
-          if (Number.isNaN(port) || !Number.isFinite(port) || port < 1 || port > 65535) {
-            throw new Error(`Invalid port: ${value}`);
-          }
-          config.port = port;
-          break;
-        }
-        case 'user':
-          config.user = value;
-          break;
-        case 'password':
-          config.password = value;
-          break;
-        case 'socket':
-          config.socketPath = value;
-          break;
-      }
+    if (arg === "--") {
+      positionalOnly = true;
+      continue;
     }
-    // Last positional argument (not starting with -) is the database name
-    else if (!token.startsWith('-')) {
-      // Only consider it a database if it's one of the last arguments and not part of a flag
-      config.database = token;
+    const long = arg.startsWith("--");
+    const separator = arg.indexOf("=");
+    const option = long ? arg.slice(2, separator < 0 ? undefined : separator) : arg[1];
+    const key = options.get(option as Parameters<typeof options.get>[0]);
+    if (key === undefined) continue;
+
+    let value = long
+      ? (separator < 0 ? undefined : arg.slice(separator + 1))
+      : (arg.length > 2 ? arg.slice(2) : undefined);
+    // MySQL accepts the optional password only as -pVALUE or --password=VALUE.
+    if (value === undefined && key !== "password") {
+      value = tokens[++i];
+      if (!value || value.startsWith("-")) throw new Error("Missing value for option " + option);
+    }
+    if (key === null || value === undefined) continue;
+    if (key === "port") {
+      const port = Number(value);
+      if (!/^\d+$/.test(value) || port < 1 || port > 65535) {
+        throw new Error("Invalid MySQL port");
+      }
+      config.port = port;
+    } else {
+      config[key] = value;
     }
   }
-
   return config;
 }

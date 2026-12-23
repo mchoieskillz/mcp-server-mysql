@@ -1,32 +1,33 @@
 import * as mysql2 from "mysql2/promise";
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
-import {
-  executeReadOnlyQuery,
-  executeWriteQuery,
-} from "../../../dist/src/db/index.js";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import * as dotenv from "dotenv";
 
-// Create test environment for schema-specific permissions
+dotenv.config({ path: ".env.test" });
+
+type DbModule = typeof import("../../../src/db/index.js");
+
 describe("Schema-specific Permissions", () => {
-  let pool: any;
+  let pool: mysql2.Pool;
+  let dbModule: DbModule;
+  let executeReadOnlyQuery: DbModule["executeReadOnlyQuery"];
+  let executeWriteQuery: DbModule["executeWriteQuery"];
 
   beforeAll(async () => {
-    // Mock environment variables for schema-specific permissions
-    process.env.ALLOW_INSERT_OPERATION = "false";
-    process.env.ALLOW_UPDATE_OPERATION = "false";
-    process.env.ALLOW_DELETE_OPERATION = "false";
-    process.env.ALLOW_DDL_OPERATION = "false";
+    vi.stubEnv("MYSQL_DB", "");
+    vi.stubEnv("MULTI_DB_WRITE_MODE", "false");
+    vi.stubEnv("ALLOW_INSERT_OPERATION", "false");
+    vi.stubEnv("ALLOW_UPDATE_OPERATION", "false");
+    vi.stubEnv("ALLOW_DELETE_OPERATION", "false");
+    vi.stubEnv("ALLOW_DDL_OPERATION", "false");
+    vi.stubEnv("SCHEMA_INSERT_PERMISSIONS", "test_schema_1:true,test_schema_2:false");
+    vi.stubEnv("SCHEMA_UPDATE_PERMISSIONS", "test_schema_1:false,test_schema_2:true");
+    vi.stubEnv("SCHEMA_DELETE_PERMISSIONS", "test_schema_1:true,test_schema_2:false");
+    vi.stubEnv("SCHEMA_DDL_PERMISSIONS", "test_schema_1:true,test_schema_2:false");
+    vi.stubEnv("ENABLE_PII_REDACTION", "false");
+    vi.resetModules();
+    dbModule = await import("../../../src/db/index.js");
+    ({ executeReadOnlyQuery, executeWriteQuery } = dbModule);
 
-    // Set schema-specific permissions
-    process.env.SCHEMA_INSERT_PERMISSIONS =
-      "test_schema_1:true,test_schema_2:false";
-    process.env.SCHEMA_UPDATE_PERMISSIONS =
-      "test_schema_1:false,test_schema_2:true";
-    process.env.SCHEMA_DELETE_PERMISSIONS =
-      "test_schema_1:true,test_schema_2:false";
-    process.env.SCHEMA_DDL_PERMISSIONS =
-      "test_schema_1:true,test_schema_2:false";
-
-    // Create connection pool for testing
     const config: any = {
       host: process.env.MYSQL_HOST || "127.0.0.1",
       port: Number(process.env.MYSQL_PORT || "3306"),
@@ -101,14 +102,9 @@ describe("Schema-specific Permissions", () => {
       connection.release();
     }
 
-    // Close the pool
     await pool.end();
-
-    // Clean up environment variables
-    delete process.env.SCHEMA_INSERT_PERMISSIONS;
-    delete process.env.SCHEMA_UPDATE_PERMISSIONS;
-    delete process.env.SCHEMA_DELETE_PERMISSIONS;
-    delete process.env.SCHEMA_DDL_PERMISSIONS;
+    if (dbModule.poolPromise) await (await dbModule.poolPromise).end();
+    vi.unstubAllEnvs();
   });
 
   // Test INSERT permission for schema_1 (allowed)

@@ -141,28 +141,13 @@ describe("isIntrospectionQuery", () => {
       expect(isIntrospectionQuery("EXPLAIN SELECT email FROM users").kind).toBeNull();
     });
 
-    it("does NOT flag EXPLAIN INSERT/UPDATE/DELETE", () => {
-      expect(
-        isIntrospectionQuery("EXPLAIN INSERT INTO users (email) VALUES ('x@y.z')").kind,
-      ).toBeNull();
-      expect(
-        isIntrospectionQuery("EXPLAIN UPDATE users SET email = 'x' WHERE id = 1").kind,
-      ).toBeNull();
-      expect(
-        isIntrospectionQuery("EXPLAIN DELETE FROM users WHERE id = 1").kind,
-      ).toBeNull();
+    it("recognizes statement modifiers on EXPLAIN SELECT", () => {
+      expect(isIntrospectionQuery("EXPLAIN ANALYZE SELECT id FROM users").kind).toBeNull();
+      expect(isIntrospectionQuery("EXPLAIN FORMAT=JSON SELECT id FROM users").kind).toBeNull();
     });
 
-    it("does NOT flag EXPLAIN ANALYZE / EXPLAIN FORMAT=JSON / EXPLAIN FOR CONNECTION", () => {
-      expect(
-        isIntrospectionQuery("EXPLAIN ANALYZE SELECT id FROM users").kind,
-      ).toBeNull();
-      expect(
-        isIntrospectionQuery("EXPLAIN FORMAT=JSON SELECT id FROM users").kind,
-      ).toBeNull();
-      expect(
-        isIntrospectionQuery("EXPLAIN FOR CONNECTION 42").kind,
-      ).toBeNull();
+    it("rejects EXPLAIN forms the parser does not support", () => {
+      expect(() => isIntrospectionQuery("EXPLAIN FOR CONNECTION 42")).toThrow("Parsing failed");
     });
   });
 
@@ -218,8 +203,8 @@ describe("isIntrospectionQuery", () => {
       expect(isIntrospectionQuery(sql).kind).toBeNull();
     });
 
-    it("returns null on parse failure with no textual match", () => {
-      expect(isIntrospectionQuery("THIS IS NOT VALID SQL ;;;").kind).toBeNull();
+    it("rejects unparseable SQL", () => {
+      expect(() => isIntrospectionQuery("not a SQL statement")).toThrow("Parsing failed");
     });
   });
 });

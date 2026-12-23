@@ -1,35 +1,34 @@
 import * as mysql2 from "mysql2/promise";
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import * as dotenv from "dotenv";
-import {
-  executeReadOnlyQuery,
-  executeWriteQuery,
-} from "../../dist/src/db/index.js";
-import * as path from "path";
-import { fileURLToPath } from "url";
 
-// Set test directory path
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+dotenv.config({ path: ".env.test" });
 
-// Mock environment variables for write operations
-process.env.ALLOW_INSERT_OPERATION = "true";
-process.env.ALLOW_UPDATE_OPERATION = "true";
-process.env.ALLOW_DELETE_OPERATION = "true";
-
-// Load test environment variables
-dotenv.config({ path: path.resolve(__dirname, "../../.env.test") });
+type DbModule = typeof import("../../src/db/index.js");
 
 describe("MySQL Integration", () => {
-  let pool: any;
+  let pool: mysql2.Pool;
+  let dbModule: DbModule;
+  let executeWriteQuery: DbModule["executeWriteQuery"];
 
   beforeAll(async () => {
-    // Create a connection pool for testing
+    vi.stubEnv("MYSQL_DB", process.env.MYSQL_DB || "mcp_test_db");
+    vi.stubEnv("ALLOW_INSERT_OPERATION", "true");
+    vi.stubEnv("ALLOW_UPDATE_OPERATION", "true");
+    vi.stubEnv("ALLOW_DELETE_OPERATION", "true");
+    vi.stubEnv("SCHEMA_INSERT_PERMISSIONS", "");
+    vi.stubEnv("SCHEMA_UPDATE_PERMISSIONS", "");
+    vi.stubEnv("SCHEMA_DELETE_PERMISSIONS", "");
+    vi.stubEnv("ENABLE_PII_REDACTION", "false");
+    vi.resetModules();
+    dbModule = await import("../../src/db/index.js");
+    ({ executeWriteQuery } = dbModule);
+
     const config: any = {
       host: process.env.MYSQL_HOST || "127.0.0.1",
       port: Number(process.env.MYSQL_PORT || "3306"),
       user: process.env.MYSQL_USER || "root",
-      database: process.env.MYSQL_DB || "mcp_test",
+      database: process.env.MYSQL_DB,
       connectionLimit: 5,
       multipleStatements: true,
     };
@@ -104,8 +103,9 @@ describe("MySQL Integration", () => {
       connection.release();
     }
 
-    // Close the pool
     await pool.end();
+    if (dbModule.poolPromise) await (await dbModule.poolPromise).end();
+    vi.unstubAllEnvs();
   });
 
   it("should connect to the database", async () => {
@@ -284,7 +284,9 @@ describe("MySQL Integration", () => {
       process.env.ALLOW_INSERT_OPERATION = "false";
 
       try {
-        const result = await executeReadOnlyQuery(
+        vi.resetModules();
+        const { executeReadOnlyQuery: executeWithoutInsert } = await import("../../src/db/index.js");
+        const result = await executeWithoutInsert(
           'INSERT INTO write_ops_test (name, value) VALUES ("Blocked Insert", 100)',
         );
 
